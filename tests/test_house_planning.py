@@ -52,7 +52,7 @@ def periods(values, start=START):
 
 
 class Context:
-    def __init__(self, values, runway, max_sessions=1):
+    def __init__(self, values, runway, max_sessions=1, charge_before_reserve=False):
         self.now = START
         self.horizon = prices.PriceHorizon(
             types.SimpleNamespace(attributes={"raw_today": periods(values)}), START
@@ -63,6 +63,8 @@ class Context:
             "size": 10, "charge_effect": 4, "charge_stop": 90,
             "sensor_id": "sensor.soc", "max_sessions": max_sessions,
         }
+        if charge_before_reserve:
+            self.options["charge_before_reserve"] = True
 
     def option(self, group, key, default=None):
         return self.options.get(key, default)
@@ -76,34 +78,75 @@ class Context:
 
 class HousePlanningTests(unittest.TestCase):
     def test_session_can_finish_after_reserve(self):
-        result = strategies.HouseStrategy(Context([1] * 6 + [.1] * 8, 1.5)).plan()
+        result = strategies.HouseStrategy(
+            Context([1] * 6 + [.1] * 8, 1.5, charge_before_reserve=True)
+        ).plan()
         window = result.windows[0]
         self.assertEqual(window["start"], START + dt.timedelta(hours=1.5))
         self.assertEqual(window["stop"], START + dt.timedelta(hours=2.5))
         self.assertNotIn("deadline_relaxed", result.details)
 
     def test_short_runway_does_not_force_earliest_window(self):
-        result = strategies.HouseStrategy(Context([2] + [.1] * 4, .25)).plan()
+        result = strategies.HouseStrategy(
+            Context([2] + [.1] * 4, .25, charge_before_reserve=True)
+        ).plan()
         self.assertEqual(result.windows[0]["start"], START + dt.timedelta(minutes=15))
         self.assertNotIn("deadline_relaxed", result.details)
 
     def test_no_runway_chooses_cheapest_in_entire_horizon(self):
-        result = strategies.HouseStrategy(Context([2] * 8 + [.1] * 4, None)).plan()
+        result = strategies.HouseStrategy(
+            Context([2] * 8 + [.1] * 4, None, charge_before_reserve=True)
+        ).plan()
         self.assertEqual(result.windows[0]["start"], START + dt.timedelta(hours=2))
 
     def test_zero_runway_starts_now(self):
-        result = strategies.HouseStrategy(Context([2] * 4 + [.1] * 4, 0)).plan()
+        result = strategies.HouseStrategy(
+            Context([2] * 4 + [.1] * 4, 0, charge_before_reserve=True)
+        ).plan()
         self.assertEqual(result.windows[0]["start"], START)
         self.assertNotIn("deadline_relaxed", result.details)
 
     def test_unreachable_start_deadline_uses_earliest_full_window(self):
-        ctx = Context([2] * 4 + [.1] * 4, .25)
+        ctx = Context([2] * 4 + [.1] * 4, .25, charge_before_reserve=True)
         ctx.horizon.periods = periods(
             [2] * 4 + [.1] * 4, start=START + dt.timedelta(hours=1)
         )
         result = strategies.HouseStrategy(ctx).plan()
         self.assertTrue(result.details["deadline_relaxed"])
         self.assertEqual(result.windows[0]["start"], START + dt.timedelta(hours=1))
+
+    def test_default_waits_for_cheapest_window_after_reserve(self):
+        result = strategies.HouseStrategy(Context([4] * 6 + [1] * 4, 1)).plan()
+        self.assertEqual(result.windows[0]["start"], START + dt.timedelta(hours=1.5))
+        self.assertEqual(result.details["hours_until_reserve"], 1)
+        self.assertNotIn("deadline_relaxed", result.details)
+
+    def test_default_waits_for_cheapest_window_at_reserve(self):
+        result = strategies.HouseStrategy(Context([4] * 4 + [1] * 4, 0)).plan()
+        self.assertEqual(result.windows[0]["start"], START + dt.timedelta(hours=1))
+
+    def test_default_can_select_published_tomorrow_prices(self):
+        ctx = Context([4] * 4, .25)
+        ctx.now = START + dt.timedelta(hours=3.5)
+        ctx.horizon = prices.PriceHorizon(
+            types.SimpleNamespace(attributes={
+                "raw_today": periods([4] * 4, ctx.now),
+                "raw_tomorrow": periods([1] * 4, ctx.now + dt.timedelta(hours=1)),
+                "tomorrow_valid": True,
+            }),
+            ctx.now,
+        )
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.windows[0]["start"], ctx.now + dt.timedelta(hours=1))
+
+    def test_default_split_sessions_can_start_after_reserve(self):
+        ctx = Context([1] * 2 + [4] * 4 + [1] * 2, .25, max_sessions=2)
+        ctx.options["min_session_minutes"] = 30
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(
+            [window["start"] for window in result.windows],
+            [START, START + dt.timedelta(hours=1.5)],
+        )
 
     def test_insufficient_prices_returns_no_window(self):
         result = strategies.HouseStrategy(Context([1, 1], .25)).plan()

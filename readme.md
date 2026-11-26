@@ -152,7 +152,9 @@ drain if the EV is actually supplied by the house battery.
 | `ready_by` | – | car | Optional fixed local deadline, e.g. `"07:00"` |
 | `ready_by_entity` | – | car | Optional `input_text` helper for a GUI-editable deadline; overrides `ready_by` |
 | `plugged_in_entity` | – | car | Charging is blocked unless this is on |
-| `reserve_pct` | `10` | house | Floor the battery is never planned below || `break_even` | `false` | house | Skip charging that cannot pay for itself |
+| `reserve_pct` | `10` | house | Reserve used for the runway estimate and discharge planning |
+| `charge_before_reserve` | `false` | house | Require charge sessions to start by the predicted reserve time |
+| `break_even` | `false` | house | Skip charging that cannot pay for itself |
 | `max_drain_kw` | `50` | house | Ignore drain samples above this limit and clear invalid stored samples |
 | `round_trip_efficiency` | `0.9` | house | Charge/discharge efficiency |
 | `cycle_cost` | `0.0` | house | Wear cost per kWh |
@@ -184,16 +186,21 @@ local time (`HH:MM`) in the helper to set the deadline; clearing it removes the 
 replans immediately. With neither deadline option set, the cheapest window in the available
 price horizon is chosen. An active charging session remains pinned until its planned stop.
 
-**House.** The drain profile estimates when the battery reaches `reserve_pct`; a charge session
-must start by then, but may finish afterward. Among eligible sessions the planner chooses the
-cheapest prices. Expected PV surplus (production minus predicted house load) is
-subtracted from the energy to buy, so a sunny tomorrow means charging less — or nothing. With
+**House.** By default, the planner selects the cheapest available charge window(s) without
+requiring charging to start before the battery reaches `reserve_pct`. The battery may reach
+reserve first, causing the house to draw from the grid until charging starts. The drain
+profile still estimates and reports the time to reserve. Set `charge_before_reserve: true` to
+require each charge session to start by that time, while allowing it to finish afterward.
+Expected PV surplus (production minus predicted house load) is subtracted from the energy to
+buy, so a sunny tomorrow means charging less — or nothing. With
 `break_even: true` the plan is dropped if `charge_price / round_trip_efficiency + cycle_cost`
-is not below the average of the most expensive periods in the horizon. If the reserve deadline
-cannot be met by a full plan whose sessions each start by that deadline, the planner prefers the
-earliest contiguous full session in the horizon and marks `deadline_relaxed`. If no such session
-exists, it falls back to the cheapest available window. A session finishing after the reserve
-deadline does not by itself relax the deadline.
+is not below the average of the most expensive periods in the horizon. When
+`charge_before_reserve` is enabled and the reserve deadline cannot be met by a full plan whose
+sessions each start by that deadline, the planner prefers the earliest contiguous full session
+in the horizon and marks `deadline_relaxed`. If no such session exists, it falls back to the
+cheapest available window. A session finishing after the reserve deadline does not by itself
+relax the deadline. The planner can only compare prices already published; it replans as prices
+and battery state change.
 
 **Discharge.** With `discharge: true` the priciest contiguous block that does not overlap a
 planned charge window is selected, and used only if `discharge_price - (charge_price /

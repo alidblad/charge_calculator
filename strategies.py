@@ -244,7 +244,7 @@ class HouseStrategy(BaseStrategy):
             return PlanResult(self.task, STATUS_IDLE, "Nothing to charge", details=details)
 
         deadline = None
-        if runway_hours is not None:
+        if self.option("charge_before_reserve", False) and runway_hours is not None:
             deadline = self.now + datetime.timedelta(hours=runway_hours)
 
         periods = self.horizon.periods
@@ -301,6 +301,8 @@ class HouseStrategy(BaseStrategy):
                 else "Cheapest available window; no full plan can start by the reserve deadline"
                 if details.get("deadline_relaxed")
                 else "Cheapest window(s) starting by the battery's predicted reserve time"
+                if deadline is not None
+                else "Cheapest available window(s)"
             ),
             windows=plan["windows"],
             details=details,
