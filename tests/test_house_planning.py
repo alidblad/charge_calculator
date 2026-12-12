@@ -16,10 +16,13 @@ def load_modules():
     dates.as_local = lambda value: value
     dates.utcnow = lambda: dt.datetime.now(dt.timezone.utc)
     dates.parse_datetime = dt.datetime.fromisoformat
+    dates.as_timestamp = lambda value: value.timestamp()
+    dates.utc_from_timestamp = lambda value: dt.datetime.fromtimestamp(value, dt.timezone.utc)
     modules = {"_charge_calculator_test": package}
     for name in (
         "homeassistant", "homeassistant.core", "homeassistant.helpers",
         "homeassistant.helpers.event", "homeassistant.helpers.storage",
+        "homeassistant.helpers.dispatcher",
         "homeassistant.util",
     ):
         modules[name] = types.ModuleType(name)
@@ -27,16 +30,17 @@ def load_modules():
     modules["homeassistant.core"].callback = lambda func: func
     modules["homeassistant.helpers.event"].async_track_state_change_event = Mock()
     modules["homeassistant.helpers.storage"].Store = Mock()
+    modules["homeassistant.helpers.dispatcher"].async_dispatcher_send = Mock()
     modules["homeassistant.util"].dt = dates
     modules["homeassistant.util.dt"] = dates
     with patch.dict(sys.modules, modules):
         return tuple(
             importlib.import_module(f"_charge_calculator_test.{name}")
-            for name in ("scheduler", "prices", "strategies", "drain")
+            for name in ("scheduler", "prices", "strategies", "drain", "coordinator")
         )
 
 
-scheduler, prices, strategies, drain = load_modules()
+scheduler, prices, strategies, drain, coordinator = load_modules()
 START = dt.datetime(2026, 10, 15, 19, 30, tzinfo=dt.timezone.utc)
 
 
@@ -62,6 +66,7 @@ class Context:
         self.options = {
             "size": 10, "charge_effect": 4, "charge_stop": 90,
             "sensor_id": "sensor.soc", "max_sessions": max_sessions,
+            "warmup_minutes": 0,
         }
         if charge_before_reserve:
             self.options["charge_before_reserve"] = True
@@ -77,6 +82,47 @@ class Context:
 
 
 class HousePlanningTests(unittest.TestCase):
+    def test_default_warmup_adds_thirty_minutes_without_lowering_power(self):
+        ctx = Context([1] * 16, None)
+        del ctx.options["warmup_minutes"]
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.details["hours_needed"], 1.5)
+        self.assertEqual(result.details["periods_needed"], 6)
+        self.assertEqual(result.details["charge_power_kw"], 4)
+        self.assertEqual(result.windows[0]["stop"], START + dt.timedelta(minutes=90))
+
+    def test_configurable_warmup_added_after_minimum_charge_time(self):
+        ctx = Context([1] * 16, None)
+        ctx.options.update({"warmup_minutes": 45, "min_charge_time": 2})
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.details["hours_needed"], 2.75)
+        self.assertEqual(result.details["periods_needed"], 11)
+
+    def test_reported_nine_percent_case_buys_eleven_periods(self):
+        ctx = Context([1] * 16, None)
+        ctx.options["warmup_minutes"] = 30
+        ctx.state_float = lambda entity: 9
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.details["hours_needed"], 2.53)
+        self.assertEqual(result.details["periods_needed"], 11)
+        self.assertEqual(result.windows[0]["stop"], START + dt.timedelta(minutes=165))
+
+    def test_warmup_does_not_schedule_when_target_already_reached(self):
+        ctx = Context([1] * 16, None)
+        ctx.options.update({"warmup_minutes": 30, "charge_stop": 50})
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "idle")
+        self.assertEqual(result.windows, [])
+
+    def test_invalid_warmup_warns_and_uses_default(self):
+        for value in (-1, "bad", float("nan"), float("inf")):
+            with self.subTest(value=value):
+                ctx = Context([1] * 16, None)
+                ctx.options["warmup_minutes"] = value
+                with self.assertLogs(level="WARNING"):
+                    result = strategies.HouseStrategy(ctx).plan()
+                self.assertEqual(result.details["hours_needed"], 1.5)
+
     def test_session_can_finish_after_reserve(self):
         result = strategies.HouseStrategy(
             Context([1] * 6 + [.1] * 8, 1.5, charge_before_reserve=True)
@@ -228,6 +274,128 @@ class DrainSourceTests(unittest.IsolatedAsyncioTestCase):
         tracker = self.tracker(stored, load_entity=None)
         await tracker.async_load()
         self.assertEqual(tracker.learned_hours, 48)
+
+
+class HouseSessionTests(unittest.IsolatedAsyncioTestCase):
+    def make_coordinator(self, soc=70, **options):
+        ctx = coordinator.ChargeCoordinator(
+            Mock(), {"house_battery": {"sensor_id": "sensor.soc", **options}}
+        )
+        ctx.state_float = Mock(return_value=soc)
+        ctx.call_action = AsyncMock(return_value=True)
+        ctx.async_save_sessions = AsyncMock()
+        ctx.sessions["house"] = {
+            "task": "house", "start_ts": START.timestamp(),
+            "stop_ts": START.timestamp() + 3600,
+            "target_pct": 90, "current_pct": 9,
+            "is_final_session": True, "session_index": 1, "hours": 1, "power_kw": 4,
+        }
+        return ctx
+
+    async def test_unfinished_final_session_extends_once_and_persists(self):
+        ctx = self.make_coordinator()
+        planned_stop = ctx.sessions["house"]["stop_ts"]
+        with self.assertLogs(level="WARNING"):
+            active = await ctx._reconcile("house", planned_stop)
+        self.assertEqual(active["stop_ts"], planned_stop + 1800)
+        self.assertEqual(active["planned_stop_ts"], planned_stop)
+        self.assertEqual(active["current_pct"], 70)
+        ctx.call_action.assert_not_awaited()
+        ctx.async_save_sessions.assert_awaited_once()
+        restored = self.make_coordinator()
+        restored.sessions = ctx._migrate_sessions(ctx.sessions)
+        active = await restored._reconcile("house", planned_stop + 900)
+        self.assertEqual(active["stop_ts"], planned_stop + 1800)
+        restored.async_save_sessions.assert_not_awaited()
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(await restored._reconcile("house", planned_stop + 1800))
+        restored.call_action.assert_awaited_once_with(active, "stop")
+        self.assertNotIn("house", restored.sessions)
+
+    async def test_target_reached_stops_early(self):
+        for extended in (False, True):
+            with self.subTest(extended=extended):
+                ctx = self.make_coordinator(soc=90)
+                active = ctx.sessions["house"]
+                if extended:
+                    active["planned_stop_ts"] = active["stop_ts"]
+                    active["stop_ts"] += 1800
+                self.assertIsNone(await ctx._reconcile("house", active["stop_ts"] - 60))
+                ctx.call_action.assert_awaited_once_with(active, "stop")
+
+    async def test_missing_soc_does_not_extend(self):
+        ctx = self.make_coordinator(soc=None)
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(await ctx._reconcile("house", ctx.sessions["house"]["stop_ts"]))
+        ctx.call_action.assert_awaited_once()
+
+    async def test_disabled_extension_and_intermediate_session_stop_on_time(self):
+        for options, final in (({"max_extension_minutes": 0}, True), ({}, False)):
+            with self.subTest(options=options, final=final):
+                ctx = self.make_coordinator(**options)
+                ctx.sessions["house"]["is_final_session"] = final
+                with self.assertLogs(level="WARNING"):
+                    self.assertIsNone(
+                        await ctx._reconcile("house", ctx.sessions["house"]["stop_ts"])
+                    )
+                ctx.call_action.assert_awaited_once()
+
+    async def test_configured_extension_is_bounded_by_original_stop(self):
+        ctx = self.make_coordinator(max_extension_minutes=10)
+        planned_stop = ctx.sessions["house"]["stop_ts"]
+        with self.assertLogs(level="WARNING"):
+            active = await ctx._reconcile("house", planned_stop + 60)
+        self.assertEqual(active["stop_ts"], planned_stop + 600)
+
+    def test_split_plan_marks_only_last_session_for_extension(self):
+        planning = Context([1] * 2 + [4] * 4 + [1] * 2, None, max_sessions=2)
+        planning.options["min_session_minutes"] = 30
+        ctx = self.make_coordinator()
+        ctx.horizon = planning.horizon
+        sessions = ctx._build_sessions(strategies.HouseStrategy(planning).plan())
+        self.assertEqual([item["is_final_session"] for item in sessions], [False, True])
+
+    async def test_late_run_cannot_restart_expired_extension(self):
+        ctx = self.make_coordinator()
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(
+                await ctx._reconcile("house", ctx.sessions["house"]["stop_ts"] + 1800)
+            )
+        ctx.call_action.assert_awaited_once()
+
+    async def test_car_keeps_existing_time_based_stop(self):
+        ctx = self.make_coordinator(soc=90)
+        active = ctx.sessions.pop("house")
+        active["task"] = "car"
+        ctx.sessions["car"] = active
+        self.assertIs(await ctx._reconcile("car", active["stop_ts"] - 60), active)
+        ctx.state_float.assert_not_called()
+        self.assertIsNone(await ctx._reconcile("car", active["stop_ts"]))
+        ctx.call_action.assert_awaited_once_with(active, "stop")
+
+    async def test_executing_run_publishes_extended_window_and_live_soc(self):
+        ctx = self.make_coordinator()
+        planned_stop = ctx.sessions["house"]["stop_ts"]
+        now = dt.datetime.fromtimestamp(planned_stop, dt.timezone.utc)
+        ctx.cfg["nordpol_entity"] = "sensor.prices"
+        ctx.hass.states.get.return_value = types.SimpleNamespace(
+            attributes={"raw_today": periods([1] * 16, now)}
+        )
+        ctx.enabled.update({"car": False, "house_discharge": False})
+        ctx.solar = types.SimpleNamespace(available=False, async_refresh=AsyncMock())
+        ctx.drain.async_save = AsyncMock()
+        ctx._log_horizon = Mock()
+        with patch.object(coordinator.dt_util, "utcnow", return_value=now):
+            with self.assertLogs(level="WARNING"):
+                result = await ctx.async_run(execute=True)
+        self.assertEqual(result["house"][0]["stop_ts"], planned_stop + 1800)
+        self.assertEqual(
+            ctx.scheduled_windows("house")[0]["stop"], now + dt.timedelta(minutes=30)
+        )
+        self.assertEqual(ctx.plans["house"]["current_pct"], 70)
+        self.assertEqual(ctx.plans["house"]["planned_stop"], now.isoformat())
+        self.assertIn("bounded extension", ctx.plans["house"]["reason"])
+        ctx.call_action.assert_not_awaited()
 
 
 if __name__ == "__main__":

@@ -53,6 +53,8 @@ CAR_DEFAULTS = {
 HOUSE_DEFAULTS = {
     "charge_effect": 4.0,
     "charge_stop": 90,
+    "warmup_minutes": 30,
+    "max_extension_minutes": 30,
     "max_sessions": 1,
     "reserve_pct": 10,
     "max_drain_kw": 50.0,

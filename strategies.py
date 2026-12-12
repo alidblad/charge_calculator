@@ -25,7 +25,9 @@ from .const import (
     STATUS_NO_WINDOW,
     STATUS_SCHEDULED,
 )
-from .helpers import as_float, as_int, local_hm, next_occurrence, parse_time_of_day
+from .helpers import (
+    as_float, as_int, local_hm, next_occurrence, nonnegative_minutes, parse_time_of_day,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -242,6 +244,14 @@ class HouseStrategy(BaseStrategy):
         )
         if hours <= 0:
             return PlanResult(self.task, STATUS_IDLE, "Nothing to charge", details=details)
+
+        warmup_minutes = nonnegative_minutes(
+            self.option("warmup_minutes", HOUSE_DEFAULTS["warmup_minutes"]),
+            HOUSE_DEFAULTS["warmup_minutes"],
+            "house_battery.warmup_minutes",
+        )
+        hours += warmup_minutes / 60
+        details["warmup_minutes"] = warmup_minutes
 
         deadline = None
         if self.option("charge_before_reserve", False) and runway_hours is not None:

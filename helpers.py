@@ -2,9 +2,21 @@
 from __future__ import annotations
 
 import datetime
+import logging
+import math
 from typing import Any, Dict, List, Optional
 
 from homeassistant.util import dt as dt_util
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def nonnegative_minutes(value: Any, default: float, option: str) -> float:
+    minutes = as_float(value)
+    if minutes is None or not math.isfinite(minutes) or minutes < 0:
+        _LOGGER.warning("Invalid %s %r, using %s minutes", option, value, default)
+        return default
+    return minutes
 
 
 class _SafeFormatDict(dict):

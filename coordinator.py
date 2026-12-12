@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 from homeassistant.core import HomeAssistant, callback
@@ -33,6 +34,7 @@ from .helpers import (
     config_get,
     local_hm,
     local_iso,
+    nonnegative_minutes,
     render_service_data,
     to_timestamp,
 )
@@ -282,6 +284,61 @@ class ChargeCoordinator:
         if not active:
             return None
 
+        if now_ts < active["start_ts"]:
+            self.sessions.pop(task, None)
+            await self.async_save_sessions()
+            return None
+
+        if task == HOUSE:
+            current_pct = self.state_float(self.option("house_battery", "sensor_id"))
+            target_pct = as_float(active.get("target_pct"))
+            if current_pct is not None and (
+                not math.isfinite(current_pct) or not 0 <= current_pct <= 100
+            ):
+                _LOGGER.warning("house: invalid state of charge %r", current_pct)
+                current_pct = None
+            active["current_pct"] = current_pct
+            valid_target = target_pct is not None and 0 <= target_pct <= 100
+            if (
+                current_pct is not None and target_pct is not None
+                and valid_target and current_pct >= target_pct
+            ):
+                await self._force_stop(task, f"target state of charge reached ({current_pct}%)")
+                return None
+
+            if now_ts >= active["stop_ts"]:
+                extension_minutes = nonnegative_minutes(
+                    self.option(
+                        "house_battery", "max_extension_minutes",
+                        HOUSE_DEFAULTS["max_extension_minutes"],
+                    ),
+                    HOUSE_DEFAULTS["max_extension_minutes"],
+                    "house_battery.max_extension_minutes",
+                )
+                extension_stop = active["stop_ts"] + extension_minutes * 60
+                if (
+                    current_pct is not None
+                    and valid_target
+                    and active.get("is_final_session", False)
+                    and "planned_stop_ts" not in active
+                    and now_ts < extension_stop
+                ):
+                    active["planned_stop_ts"] = active["stop_ts"]
+                    active["stop_ts"] = extension_stop
+                    active["hours"] = round((extension_stop - active["start_ts"]) / 3600, 3)
+                    _LOGGER.warning(
+                        "house: window ended at %s%% below target %s%%; extending until %s "
+                        "(may charge outside the planned cheap window)",
+                        current_pct, target_pct, local_hm(extension_stop),
+                    )
+                    await self.async_save_sessions()
+                else:
+                    _LOGGER.warning(
+                        "house: stopping at %s%% (target %s%%); target not confirmed, "
+                        "extension unavailable or exhausted",
+                        current_pct, target_pct,
+                    )
+
         if now_ts >= active["stop_ts"]:
             _LOGGER.info(
                 "%s session finished (%s -> %s), sending stop",
@@ -290,11 +347,6 @@ class ChargeCoordinator:
                 local_hm(active["stop_ts"]),
             )
             await self.call_action(active, "stop")
-            self.sessions.pop(task, None)
-            await self.async_save_sessions()
-            return None
-
-        if now_ts < active["start_ts"]:
             self.sessions.pop(task, None)
             await self.async_save_sessions()
             return None
@@ -381,7 +433,12 @@ class ChargeCoordinator:
                         }
                     ]
                 }
-                self._publish_active(active, now_ts, "Session in progress, plan pinned until it ends")
+                self._publish_active(
+                    active, now_ts,
+                    "Below target; charging within the bounded extension"
+                    if "planned_stop_ts" in active
+                    else "Session in progress, plan pinned until it ends",
+                )
                 result[task] = [active]
                 continue
 
@@ -453,6 +510,7 @@ class ChargeCoordinator:
                     "target_pct": details.get("target_pct"),
                     "reserve_pct": details.get("reserve_pct"),
                     "current_pct": details.get("current_pct"),
+                    "is_final_session": index == len(outcome.windows),
                 }
             )
         return sessions
@@ -473,6 +531,7 @@ class ChargeCoordinator:
             charge_power_kw=session.get("power_kw"),
             average_price=session.get("avg_price"),
             minutes_remaining=round((session["stop_ts"] - now_ts) / 60),
+            planned_stop=local_iso(session.get("planned_stop_ts")),
         )
 
     def _log_horizon(self) -> None:
@@ -522,6 +581,11 @@ class ChargeCoordinator:
                 "%s: solar is expected to contribute %.2f kWh, buying that much less",
                 task,
                 details["solar_offset_kwh"],
+            )
+        if details.get("warmup_minutes"):
+            _LOGGER.info(
+                "%s: charge duration includes %.1f minutes of battery warm-up allowance",
+                task, details["warmup_minutes"],
             )
         if details.get("hours_until_reserve") is not None:
             _LOGGER.info(

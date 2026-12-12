@@ -45,6 +45,8 @@ charge_calculator:
 	house_battery:
 		sensor_id: sensor.house_battery_soc
 		size: 10
+		warmup_minutes: 30
+		max_extension_minutes: 30
 		reserve_pct: 10
 		max_sessions: 2
 		min_session_minutes: 60
@@ -145,6 +147,8 @@ drain if the EV is actually supplied by the house battery.
 | `sensor_id` | – | both | State-of-charge sensor in percent |
 | `size` | – | both | Usable capacity in kWh |
 | `min_charge_time` | `0` | both | Minimum total charge time in hours |
+| `warmup_minutes` | `30` | house | Extra minutes added after calculating charge time and applying `min_charge_time`; `0` disables |
+| `max_extension_minutes` | `30` | house | Maximum extra time beyond the final planned window if live SoC is below target; `0` disables |
 | `max_sessions` | `1` | both | Upper limit on windows per plan |
 | `min_session_minutes` | `60` | both | Shortest allowed single window |
 | `min_saving_ratio` | `0.03` | both | Extra windows only used if they cut cost by this fraction |
@@ -202,6 +206,13 @@ cheapest available window. A session finishing after the reserve deadline does n
 relax the deadline. The planner can only compare prices already published; it replans as prices
 and battery state change.
 
+**Cold batteries.** House charging adds `warmup_minutes` to the calculated duration before
+rounding up to whole price periods. This is a fixed allowance, not temperature detection;
+it does not lower the power sent to the inverter. It is added once per plan, not once per
+split session, and is not applied when no energy needs to be bought. Set it higher for a
+longer cold start, or to `0` to restore the previous duration calculation.
+Negative, nonnumeric or nonfinite warm-up/extension values are logged and replaced by defaults.
+
 **Discharge.** With `discharge: true` the priciest contiguous block that does not overlap a
 planned charge window is selected, and used only if `discharge_price - (charge_price /
 efficiency + cycle_cost)` clears `min_discharge_spread`.
@@ -223,6 +234,20 @@ answer "will solar refill the battery tomorrow?", which is all the planner asks 
 `*_stop_action` when it ends. The running session is persisted, so it survives a restart
 without being re-triggered, and is pinned while it runs so a price update cannot move the
 window out from under an active session.
+
+House charging checks live SoC on each executing run and stops early when the session target
+is reached. If the final session ends below target, it may continue for up to
+`max_extension_minutes` beyond the original stop time. This can buy electricity outside the
+cheap window. The extended stop is persisted across restarts and is not repeatedly extended;
+the active plan reports the original stop in `planned_stop` and an extension reason.
+Intermediate split sessions stop on schedule. Legacy stored sessions without final-session
+information also stop on schedule. Missing or invalid SoC prevents a new extension. If the
+target cannot be confirmed at the time limit, charging stops with a warning and normal
+planning resumes; reaching the target is not guaranteed.
+Checks and stop actions occur on executing runs (normally every `interval_minutes`), so a
+stop can be delayed until the next run. The inverter's own target and safety limits remain
+in effect. Car charging and house discharge retain their existing time-based stops.
+Set both new options to `0` to disable the extra planned time and extension.
 
 Placeholders available in every `data` block:
 
