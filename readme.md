@@ -152,6 +152,7 @@ drain if the EV is actually supplied by the house battery.
 | `max_sessions` | `1` | both | Upper limit on windows per plan |
 | `min_session_minutes` | `60` | both | Shortest allowed single window |
 | `min_saving_ratio` | `0.03` | both | Extra windows only used if they cut cost by this fraction |
+| `optimize_household_cost` | `false` | house | Optimize estimated household cost instead of always filling at the lowest charging price |
 | `enable_entity` | – | both | Optional external toggle; scheduling is off while it is off |
 | `ready_by` | – | car | Optional fixed local deadline, e.g. `"07:00"` |
 | `ready_by_entity` | – | car | Optional `input_text` helper for a GUI-editable deadline; overrides `ready_by` |
@@ -206,7 +207,42 @@ cheapest available window. A session finishing after the reserve deadline does n
 relax the deadline. The planner can only compare prices already published; it replans as prices
 and battery state change.
 
-**Cold batteries.** House charging adds `warmup_minutes` to the calculated duration before
+**Household-cost mode.** Set `house_battery.optimize_household_cost: true` to compare
+the estimated cost of household grid consumption and charging across published price
+periods. The planner uses the learned load profile, forecast solar, reserve, charging power,
+round-trip efficiency and cycle cost. It may charge earlier, charge only partly, or not charge.
+The configured charge target is a ceiling, not a goal. When the house plan is scheduled or
+idle, `household_cost` and `no_charge_cost` show the estimated cost of the selected plan and
+not charging, respectively.
+For example, add this option under the existing `charge_calculator.house_battery` section:
+
+```yaml
+optimize_household_cost: true
+```
+
+The calculation considers only published prices and assigns no value to energy remaining
+after the horizon; it may leave the battery at reserve when the horizon ends. It is an
+approximation: charging decisions use whole price periods and battery state is bucketed in
+0.5% increments. It assumes the battery supplies household load when not charging and
+the grid supplies that load during a forced charge. A warm-up allowance is modeled as time
+with no grid charging at the start of **each** session, although actual charging may start
+sooner. Solar and load forecasts and actual inverter behavior can differ.
+
+The session limit and minimum session duration still apply; for split sessions,
+`min_saving_ratio` compares total estimated household costs against the best single session.
+If `charge_before_reserve` is enabled, new sessions must start by the predicted reserve time;
+unlike the standard planner, this mode does not relax that constraint. The separate
+`break_even` check is replaced by the cost comparison. Cost-planned sessions stop on schedule
+and never use `max_extension_minutes`, since extending them changes the chosen partial charge.
+Early stopping at the configured target remains enabled.
+
+This mode requires a learned load forecast, a solar forecast if solar is configured,
+continuous published prices, and
+`min_charge_time: 0`. It does not model forced-discharge scheduling, so turn that scheduling
+off when using it. Missing or unsupported inputs make the house plan `unavailable` and log
+the reason rather than silently reverting to the old planner.
+
+**Cold batteries.** In the standard planner, house charging adds `warmup_minutes` to the calculated duration before
 rounding up to whole price periods. This is a fixed allowance, not temperature detection;
 it does not lower the power sent to the inverter. It is added once per plan, not once per
 split session, and is not applied when no energy needs to be bought. Set it higher for a
@@ -234,6 +270,9 @@ answer "will solar refill the battery tomorrow?", which is all the planner asks 
 `*_stop_action` when it ends. The running session is persisted, so it survives a restart
 without being re-triggered, and is pinned while it runs so a price update cannot move the
 window out from under an active session.
+
+Planning runs are serialized, including manual calls, so overlapping updates cannot send
+duplicate start or stop actions for the same session.
 
 House charging checks live SoC on each executing run and stops early when the session target
 is reached. If the final session ends below target, it may continue for up to

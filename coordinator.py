@@ -1,6 +1,7 @@
 """Orchestrates planning, action execution and session persistence."""
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import math
@@ -67,6 +68,7 @@ class ChargeCoordinator:
         self.plans: Dict[str, Dict[str, Any]] = {}
         self.prices: List[Dict[str, Any]] = []
         self.price_stats: Dict[str, Any] = {}
+        self._run_lock = asyncio.Lock()
 
         house = self.cfg.get("house_battery", {}) or {}
         self.drain = DrainTracker(
@@ -320,6 +322,7 @@ class ChargeCoordinator:
                     current_pct is not None
                     and valid_target
                     and active.get("is_final_session", False)
+                    and active.get("allow_extension", True)
                     and "planned_stop_ts" not in active
                     and now_ts < extension_stop
                 ):
@@ -374,6 +377,10 @@ class ChargeCoordinator:
     # --- main entry point --------------------------------------------------
 
     async def async_run(self, overrides: Optional[Dict[str, Any]] = None, execute: bool = False) -> Dict[str, Any]:
+        async with self._run_lock:
+            return await self._async_run(overrides, execute)
+
+    async def _async_run(self, overrides: Optional[Dict[str, Any]], execute: bool) -> Dict[str, Any]:
         self._overrides = overrides or {}
         self._run_plans = {}
         self.now = dt_util.utcnow()
@@ -442,7 +449,11 @@ class ChargeCoordinator:
                 result[task] = [active]
                 continue
 
-            outcome = strategy.plan()
+            outcome = (
+                await strategy.async_plan()
+                if isinstance(strategy, HouseStrategy)
+                else strategy.plan()
+            )
             self._run_plans[task] = {"windows": outcome.windows}
 
             if not outcome.windows:
@@ -511,6 +522,7 @@ class ChargeCoordinator:
                     "reserve_pct": details.get("reserve_pct"),
                     "current_pct": details.get("current_pct"),
                     "is_final_session": index == len(outcome.windows),
+                    "allow_extension": window.get("allow_extension", True),
                 }
             )
         return sessions

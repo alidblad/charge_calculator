@@ -1,4 +1,5 @@
 """Focused planner tests with only Home Assistant adapters stubbed."""
+import asyncio
 import datetime as dt
 import importlib
 from pathlib import Path
@@ -62,7 +63,7 @@ class Context:
             types.SimpleNamespace(attributes={"raw_today": periods(values)}), START
         )
         self.drain = types.SimpleNamespace(hours_until=lambda *args: runway)
-        self.solar = types.SimpleNamespace(available=False)
+        self.solar = types.SimpleNamespace(available=False, peak_kw=0)
         self.options = {
             "size": 10, "charge_effect": 4, "charge_stop": 90,
             "sensor_id": "sensor.soc", "max_sessions": max_sessions,
@@ -221,6 +222,114 @@ class HousePlanningTests(unittest.TestCase):
         self.assertEqual(result["windows"], [])
 
 
+class HouseCostPlanningTests(unittest.TestCase):
+    def context(self, values, load_kw=1):
+        ctx = Context(values, None)
+        ctx.options.update({
+            "optimize_household_cost": True, "reserve_pct": 10,
+            "min_session_minutes": 15, "round_trip_efficiency": 1,
+        })
+        ctx.state_float = lambda entity: 10
+        ctx.drain.predict_kwh = lambda start, end: load_kw * (end - start).total_seconds() / 3600
+        return ctx
+
+    def test_charges_before_expensive_household_use_not_later_cheapest(self):
+        ctx = self.context([1] * 4 + [4] * 4 + [.5] * 4, load_kw=2)
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "scheduled")
+        self.assertLess(result.windows[0]["start"], START + dt.timedelta(hours=1))
+        self.assertEqual(result.details["household_cost"], 5)
+        self.assertEqual(result.details["no_charge_cost"], 11)
+
+    def test_does_not_charge_when_it_cannot_save_money(self):
+        ctx = self.context([2] * 4 + [1] * 4)
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "idle")
+        self.assertEqual(result.windows, [])
+
+    def test_uses_partial_window_without_extending_to_full_target(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(len(result.windows), 1)
+        self.assertEqual(result.windows[0]["period_count"], 1)
+        self.assertFalse(result.windows[0]["allow_extension"])
+
+    def test_missing_load_forecast_is_reported(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        ctx.drain.predict_kwh = lambda start, end: None
+        with self.assertLogs(level="WARNING"):
+            result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("load", result.reason.lower())
+
+    def test_solar_surplus_can_remove_need_for_grid_charging(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        ctx.solar = types.SimpleNamespace(
+            available=True, peak_kw=2,
+            expected_kwh=lambda start, end: (
+                2 * (end - start).total_seconds() / 3600 if start < START + dt.timedelta(hours=1)
+                else 0
+            ),
+        )
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "idle")
+        self.assertEqual(result.windows, [])
+
+    def test_missing_configured_solar_forecast_is_reported(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        ctx.solar.peak_kw = 2
+        with self.assertLogs(level="WARNING"):
+            result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("solar forecast", result.reason.lower())
+
+    def test_forced_discharge_is_reported_as_unsupported(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        ctx.options["discharge"] = True
+        ctx.is_enabled = lambda task: True
+        with self.assertLogs(level="WARNING"):
+            result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("forced-discharge", result.reason)
+
+    def test_warmup_and_minimum_duration_are_included(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        ctx.options.update({"warmup_minutes": 30, "min_session_minutes": 60})
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "scheduled")
+        self.assertGreaterEqual(result.windows[0]["period_count"], 4)
+
+    def test_round_trip_loss_can_make_charging_unprofitable(self):
+        ctx = self.context([1] * 4 + [1.1] * 4)
+        ctx.options["round_trip_efficiency"] = .8
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "idle")
+
+    def test_two_charge_sessions_can_cover_two_expensive_periods(self):
+        ctx = self.context([1] * 4 + [4] * 4 + [1] * 4 + [4] * 4, load_kw=2)
+        ctx.options.update({"size": 2, "max_sessions": 2, "min_saving_ratio": 0})
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(len(result.windows), 2)
+        self.assertEqual(result.details["household_cost"], 10.4)
+        self.assertEqual(result.details["no_charge_cost"], 20)
+
+    def test_unpriced_gap_is_reported_instead_of_ignored(self):
+        ctx = self.context([1] * 4 + [4] * 4)
+        del ctx.horizon.periods[2]
+        with self.assertLogs(level="WARNING"):
+            result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("gap", result.reason)
+
+    def test_current_full_battery_can_be_recharged_after_predicted_drain(self):
+        ctx = self.context([1] * 4 + [.5] * 4 + [4] * 4, load_kw=4)
+        ctx.options["charge_stop"] = 20
+        ctx.state_float = lambda entity: 20
+        result = strategies.HouseStrategy(ctx).plan()
+        self.assertEqual(result.status, "scheduled")
+        self.assertGreater(result.windows[0]["start"], START)
+
+
 class DrainSourceTests(unittest.IsolatedAsyncioTestCase):
     def tracker(self, stored, load_entity="sensor.house_without_ev"):
         tracker = drain.DrainTracker(
@@ -340,6 +449,52 @@ class HouseSessionTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ctx.call_action.assert_awaited_once()
 
+    async def test_cost_planned_session_never_extends(self):
+        ctx = self.make_coordinator()
+        ctx.sessions["house"]["allow_extension"] = False
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(await ctx._reconcile("house", ctx.sessions["house"]["stop_ts"]))
+        ctx.call_action.assert_awaited_once()
+
+    async def test_cost_planning_runs_in_executor(self):
+        planning = HouseCostPlanningTests().context([1] * 4 + [4] * 4)
+        executor = AsyncMock(side_effect=lambda solve: solve())
+        planning.hass = types.SimpleNamespace(async_add_executor_job=executor)
+        result = await strategies.HouseStrategy(planning).async_plan()
+        self.assertEqual(result.status, "scheduled")
+        executor.assert_awaited_once()
+
+    async def test_coordinator_publishes_cost_plan(self):
+        ctx = self.make_coordinator(
+            soc=10, size=10, optimize_household_cost=True, warmup_minutes=0,
+            min_session_minutes=15, round_trip_efficiency=1,
+        )
+        ctx.sessions.clear()
+        ctx.cfg["nordpol_entity"] = "sensor.prices"
+        ctx.hass.states.get.return_value = types.SimpleNamespace(
+            attributes={"raw_today": periods([1] * 4 + [4] * 4)}
+        )
+        ctx.hass.async_add_executor_job = AsyncMock(side_effect=lambda solve: solve())
+        ctx.enabled.update({"car": False, "house_discharge": False})
+        ctx.solar = types.SimpleNamespace(available=False, peak_kw=0, async_refresh=AsyncMock())
+        ctx.drain.async_save = AsyncMock()
+        ctx.drain.predict_kwh = lambda start, end: (end - start).total_seconds() / 3600
+        ctx._log_horizon = Mock()
+        with patch.object(coordinator.dt_util, "utcnow", return_value=START):
+            result = await ctx.async_run(execute=True)
+        self.assertIn("house", result)
+        self.assertFalse(result["house"][0]["allow_extension"])
+        self.assertEqual(ctx.plans["house"]["status"], "scheduled")
+        ctx.hass.async_add_executor_job.assert_awaited_once()
+
+    def test_cost_plan_keeps_extension_disabled_in_built_session(self):
+        planning = HouseCostPlanningTests().context([1] * 4 + [4] * 4)
+        outcome = strategies.HouseStrategy(planning).plan()
+        ctx = self.make_coordinator()
+        ctx.horizon = planning.horizon
+        session = ctx._build_sessions(outcome)[0]
+        self.assertFalse(session["allow_extension"])
+
     async def test_configured_extension_is_bounded_by_original_stop(self):
         ctx = self.make_coordinator(max_extension_minutes=10)
         planned_stop = ctx.sessions["house"]["stop_ts"]
@@ -396,6 +551,43 @@ class HouseSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.plans["house"]["planned_stop"], now.isoformat())
         self.assertIn("bounded extension", ctx.plans["house"]["reason"])
         ctx.call_action.assert_not_awaited()
+
+    async def test_overlapping_runs_do_not_duplicate_stop_and_restart(self):
+        ctx = self.make_coordinator(max_extension_minutes=0, size=10)
+        now = dt.datetime.fromtimestamp(ctx.sessions["house"]["stop_ts"], dt.timezone.utc)
+        ctx.cfg["nordpol_entity"] = "sensor.prices"
+        ctx.hass.states.get.return_value = types.SimpleNamespace(
+            attributes={"raw_today": periods([1] * 16, now)}
+        )
+        ctx.enabled.update({"car": False, "house_discharge": False})
+        ctx.solar = types.SimpleNamespace(available=False, async_refresh=AsyncMock())
+        ctx.drain.async_save = AsyncMock()
+        ctx._log_horizon = Mock()
+        started = {kind: asyncio.Event() for kind in ("stop", "start")}
+        release = {kind: asyncio.Event() for kind in ("stop", "start")}
+        calls = []
+
+        async def call_action(session, kind):
+            calls.append(kind)
+            started[kind].set()
+            await release[kind].wait()
+            return True
+
+        ctx.call_action = AsyncMock(side_effect=call_action)
+        with patch.object(coordinator.dt_util, "utcnow", return_value=now):
+            with self.assertLogs(level="WARNING"):
+                first = asyncio.create_task(ctx.async_run(execute=True))
+                await asyncio.wait_for(started["stop"].wait(), 1)
+                second = asyncio.create_task(ctx.async_run(execute=True))
+                await asyncio.sleep(0)
+                release["stop"].set()
+                await asyncio.wait_for(started["start"].wait(), 1)
+                await asyncio.sleep(0)
+                release["start"].set()
+                await asyncio.wait_for(asyncio.gather(first, second), 1)
+
+        self.assertEqual(calls, ["stop", "start"])
+        self.assertIn("house", ctx.sessions)
 
 
 if __name__ == "__main__":

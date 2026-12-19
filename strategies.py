@@ -6,8 +6,10 @@ the car is a deadline-constrained cost minimisation, the house battery is arbitr
 from __future__ import annotations
 
 import datetime
+from functools import partial
 import logging
-from typing import Any, Dict, List, Optional
+import math
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from homeassistant.util import dt as dt_util
 
@@ -24,6 +26,7 @@ from .const import (
     STATUS_NOT_PROFITABLE,
     STATUS_NO_WINDOW,
     STATUS_SCHEDULED,
+    STATUS_UNAVAILABLE,
 )
 from .helpers import (
     as_float, as_int, local_hm, next_occurrence, nonnegative_minutes, parse_time_of_day,
@@ -189,6 +192,35 @@ class CarStrategy(BaseStrategy):
         )
 
 
+class HouseCostProblem:
+    """Prepared cost model that can be solved outside the event loop."""
+
+    def __init__(
+        self, calculate: Callable[[], Dict[str, Any]], details: Dict[str, Any],
+    ) -> None:
+        self.calculate = calculate
+        self.details = details
+
+    def solve(self) -> PlanResult:
+        plan = self.calculate()
+        details = {
+            **self.details,
+            "household_cost": round(plan["cost"], 4),
+            "no_charge_cost": round(plan["no_charge_cost"], 4),
+        }
+        if not plan["windows"]:
+            return PlanResult(
+                HOUSE, STATUS_IDLE,
+                "No charging reduces estimated household cost within published prices",
+                details=details,
+            )
+        return PlanResult(
+            HOUSE, STATUS_SCHEDULED,
+            "Lowest estimated household cost within published prices",
+            windows=plan["windows"], details=details,
+        )
+
+
 class HouseStrategy(BaseStrategy):
     """Buy only what is needed to bridge to the next cheap spot, and only when it pays."""
 
@@ -196,6 +228,16 @@ class HouseStrategy(BaseStrategy):
     config_key = "house_battery"
 
     def plan(self) -> PlanResult:
+        prepared = self._prepare_plan()
+        return prepared.solve() if isinstance(prepared, HouseCostProblem) else prepared
+
+    async def async_plan(self) -> PlanResult:
+        prepared = self._prepare_plan()
+        if isinstance(prepared, HouseCostProblem):
+            return await self.ctx.hass.async_add_executor_job(prepared.solve)
+        return prepared
+
+    def _prepare_plan(self) -> Union[PlanResult, HouseCostProblem]:
         power_kw = as_float(
             self.ctx.override("house_charge_effect", self.option("charge_effect")),
             HOUSE_DEFAULTS["charge_effect"],
@@ -222,6 +264,11 @@ class HouseStrategy(BaseStrategy):
         if runway_hours is not None:
             details["hours_until_reserve"] = round(runway_hours, 1)
             details["empty_at"] = local_hm(self.now + datetime.timedelta(hours=runway_hours))
+
+        if self.option("optimize_household_cost", False):
+            return self._plan_household_cost(
+                current_pct, target_pct, reserve_pct, size, power_kw, runway_hours, details
+            )
 
         solar_kwh = self._usable_solar(current_pct, size, target_pct, runway_hours)
         if solar_kwh:
@@ -317,6 +364,85 @@ class HouseStrategy(BaseStrategy):
             windows=plan["windows"],
             details=details,
         )
+
+    def _plan_household_cost(
+        self, current_pct: float, target_pct: int, reserve_pct: float, size: float,
+        power_kw: float, runway_hours: Optional[float], details: Dict[str, Any],
+    ) -> Union[PlanResult, HouseCostProblem]:
+        def unavailable(reason):
+            _LOGGER.warning("house: household-cost planning unavailable: %s", reason)
+            return PlanResult(self.task, STATUS_UNAVAILABLE, reason, details=details)
+
+        efficiency = as_float(
+            self.option("round_trip_efficiency", DEFAULTS["round_trip_efficiency"])
+        )
+        cycle_cost = as_float(self.option("cycle_cost", DEFAULTS["cycle_cost"]))
+        min_minutes = as_float(
+            self.option("min_session_minutes", DEFAULTS["min_session_minutes"])
+        )
+        saving_ratio = as_float(
+            self.option("min_saving_ratio", DEFAULTS["min_saving_ratio"])
+        )
+        max_windows = as_float(
+            self.ctx.override(
+                "house_max_sessions",
+                self.option("max_sessions", HOUSE_DEFAULTS["max_sessions"]),
+            )
+        )
+        minimum_charge = as_float(self.option("min_charge_time", 0.0))
+        if (efficiency is None or cycle_cost is None or min_minutes is None
+                or saving_ratio is None or max_windows is None or minimum_charge is None):
+            return unavailable("Invalid battery or household-cost planning configuration")
+        values = (current_pct, target_pct, reserve_pct, size, power_kw, efficiency,
+                  cycle_cost, min_minutes, saving_ratio, minimum_charge, max_windows)
+        if any(not math.isfinite(value) for value in values):
+            return unavailable("Invalid battery or household-cost planning configuration")
+        if not (0 <= current_pct <= 100 and 0 <= reserve_pct <= target_pct <= 100
+                and size > 0 and power_kw > 0 and 0 < efficiency <= 1
+                and cycle_cost >= 0 and min_minutes > 0 and 0 <= saving_ratio <= 1
+                and minimum_charge >= 0 and max_windows >= 1 and max_windows.is_integer()):
+            return unavailable("Invalid battery or household-cost planning configuration")
+        if minimum_charge:
+            return unavailable("Household-cost planning does not support min_charge_time")
+        if self.option("discharge", False) and self.ctx.is_enabled(HOUSE_DISCHARGE):
+            return unavailable("Turn off forced-discharge scheduling for household-cost planning")
+        if self.ctx.solar.peak_kw > 0 and not self.ctx.solar.available:
+            return unavailable("Configured solar forecast is unavailable")
+
+        warmup = nonnegative_minutes(
+            self.option("warmup_minutes", HOUSE_DEFAULTS["warmup_minutes"]),
+            HOUSE_DEFAULTS["warmup_minutes"],
+            "house_battery.warmup_minutes",
+        )
+        forecast = []
+        previous_end = self.now
+        for period in self.horizon.periods:
+            start = max(period["start"], self.now)
+            if start != previous_end:
+                return unavailable("Published prices contain a gap or overlap")
+            end = period["end"]
+            load = self.ctx.drain.predict_kwh(start, end)
+            if load is None or not math.isfinite(load) or load < 0:
+                return unavailable("Household load forecast is unavailable or invalid")
+            solar = self.ctx.solar.expected_kwh(start, end) if self.ctx.solar.available else 0.0
+            if not math.isfinite(solar) or solar < 0 or not math.isfinite(period["value"]):
+                return unavailable("Price or solar forecast is invalid")
+            forecast.append({**period, "load_kwh": load, "solar_kwh": solar})
+            previous_end = end
+
+        deadline = None
+        if self.option("charge_before_reserve", False) and runway_hours is not None:
+            deadline = self.now + datetime.timedelta(hours=runway_hours)
+        calculate = partial(
+            scheduler.plan_household_cost,
+            periods=forecast, now=self.now, size=size, initial_kwh=size * current_pct / 100,
+            reserve_kwh=size * reserve_pct / 100, target_kwh=size * target_pct / 100,
+            power_kw=power_kw, efficiency=efficiency, cycle_cost=cycle_cost,
+            max_windows=int(max_windows), min_minutes=min_minutes, warmup_minutes=warmup,
+            min_saving_ratio=saving_ratio, latest_start=deadline,
+        )
+        details["warmup_minutes"] = warmup
+        return HouseCostProblem(calculate, details)
 
     def _usable_solar(
         self,

@@ -35,6 +35,8 @@ PLAN_ATTRIBUTE_KEYS = (
     "average_price",
     "plan_cost",
     "baseline_cost",
+    "household_cost",
+    "no_charge_cost",
     "saving_vs_single_window",
     "effective_charge_price",
     "expected_discharge_price",

@@ -185,3 +185,118 @@ def weighted_average(windows: List[Dict[str, Any]]) -> Optional[float]:
     if total <= 0:
         return None
     return sum(window["avg"] * window["period_count"] for window in windows) / total
+
+
+def plan_household_cost(
+    periods: List[Dict[str, Any]],
+    now: datetime.datetime,
+    size: float,
+    initial_kwh: float,
+    reserve_kwh: float,
+    target_kwh: float,
+    power_kw: float,
+    efficiency: float,
+    cycle_cost: float,
+    max_windows: int,
+    min_minutes: float,
+    warmup_minutes: float,
+    min_saving_ratio: float,
+    latest_start: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Approximate minimum cost over the published horizon using 0.5% SoC buckets."""
+    # Each node contains cost, exact energy, predecessor and whether this period charges.
+    initial = (0.0, initial_kwh, None, False)
+    states = {(round(initial_kwh / size * 200), 0, 0.0): initial}
+    progress_limit = max(min_minutes, warmup_minutes)
+
+    def update(next_states, key, node):
+        previous = next_states.get(key)
+        if previous is None or node[0] < previous[0] - 1e-9:
+            next_states[key] = node
+
+    for period in periods:
+        start = max(period["start"], now)
+        minutes = (period["end"] - start).total_seconds() / 60
+        if minutes <= 0:
+            continue
+        load = period["load_kwh"]
+        solar = period["solar_kwh"]
+        net_load = max(load - solar, 0.0)
+        surplus = max(solar - load, 0.0)
+        price = period["value"]
+        next_states = {}
+
+        for (_, count, elapsed), node in states.items():
+            cost, energy = node[:2]
+            can_stop = elapsed == 0 or elapsed >= min_minutes or energy >= target_kwh - 1e-9
+            if can_stop:
+                used = min(net_load, max(energy - reserve_kwh, 0.0))
+                next_energy = min(size, energy - used + surplus)
+                next_cost = cost + (net_load - used) * price + used * cycle_cost
+                key = (round(next_energy / size * 200), count, 0.0)
+                update(next_states, key, (next_cost, next_energy, node, False))
+
+            continuing = elapsed > 0
+            if energy >= target_kwh - 1e-9:
+                continue
+            if not continuing and (
+                count >= max_windows
+                or (latest_start is not None and start > latest_start)
+            ):
+                continue
+            next_count = count if continuing else count + 1
+            charge_minutes = max(minutes - max(warmup_minutes - elapsed, 0.0), 0.0)
+            solar_energy = min(surplus, max(size - energy, 0.0))
+            grid_energy = min(
+                power_kw * charge_minutes / 60,
+                max(target_kwh - energy - solar_energy, 0.0),
+            )
+            next_energy = energy + solar_energy + grid_energy
+            next_cost = cost + (net_load + grid_energy / efficiency) * price
+            next_elapsed = round(min(elapsed + minutes, progress_limit), 6)
+            key = (round(next_energy / size * 200), next_count, next_elapsed)
+            update(next_states, key, (next_cost, next_energy, node, True))
+        states = next_states
+
+    best_by_count = {}
+    for (_, count, elapsed), node in states.items():
+        if elapsed and elapsed < min_minutes and node[1] < target_kwh - 1e-9:
+            continue
+        best = best_by_count.get(count)
+        if best is None or node[0] < best[0]:
+            best_by_count[count] = node
+
+    baseline = best_by_count[0]
+    best = baseline
+    one_window = best_by_count.get(1)
+    if one_window is not None and one_window[0] < best[0] - 1e-9:
+        best = one_window
+    for count, candidate in best_by_count.items():
+        if count <= 1 or one_window is None:
+            continue
+        saving = one_window[0] - candidate[0]
+        if candidate[0] < best[0] - 1e-9 and saving >= abs(one_window[0]) * min_saving_ratio:
+            best = candidate
+
+    selected = []
+    node = best
+    while node[2] is not None:
+        selected.append(node[3])
+        node = node[2]
+    selected.reverse()
+    windows = []
+    for period, charging in zip(periods, selected):
+        if not charging:
+            continue
+        if windows and windows[-1]["stop"] == period["start"]:
+            window = windows[-1]
+            count = window["period_count"]
+            window["avg"] = (window["avg"] * count + period["value"]) / (count + 1)
+            window["period_count"] += 1
+            window["stop"] = period["end"]
+        else:
+            windows.append({
+                "start": period["start"], "stop": period["end"],
+                "avg": period["value"], "period_count": 1, "allow_extension": False,
+            })
+    return {"windows": windows, "cost": best[0], "no_charge_cost": baseline[0]}
